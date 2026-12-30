@@ -3,13 +3,15 @@
 const fs = require('fs');
 const path = require('path');
 
-const MIN_FILE_SIZE = 100 * 1024;
+const MIN_FILE_SIZE = 100 * 1000;
 const OTHER = '(webpack runtime / other)';
 
 /**
  * After a build, prints the biggest packages of a bundle to the console and writes
  * the packages of at least 100 KB to a text file. Package sizes are the "Stat" sizes of
- * webpack-bundle-analyzer (module sources before minification).
+ * webpack-bundle-analyzer (module sources before minification), counted per package.
+ * The analyzer counts per folder instead, so a folder there also includes other
+ * packages that webpack merged into its modules, and its nested node_modules.
  *
  * Options:
  *   asset      RegExp for the JS file to inspect, e.g. /js\/index/. Default: the biggest JS file.
@@ -180,9 +182,10 @@ function relative(from, to) {
   return path.relative(from, to).replace(/\\/g, '/') || '.';
 }
 
+// 1 MB = 1,000,000 bytes, as in the webpack-bundle-analyzer 5 report.
 function formatSize(bytes) {
-  if (bytes >= 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(2)} MB`;
-  if (bytes >= 1024) return `${(bytes / 1024).toFixed(2)} KB`;
+  if (bytes >= 1e6) return `${(bytes / 1e6).toFixed(2)} MB`;
+  if (bytes >= 1e3) return `${(bytes / 1e3).toFixed(2)} KB`;
   return `${bytes} B`;
 }
 
