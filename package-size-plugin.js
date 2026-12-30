@@ -3,22 +3,25 @@
 const fs = require('fs');
 const path = require('path');
 
+const MIN_FILE_SIZE = 100 * 1024;
 const OTHER = '(webpack runtime / other)';
 
 /**
  * After a build, prints the biggest packages of a bundle to the console and writes
- * the full package list to a text file. Package sizes are the "Stat" sizes of
+ * the packages of at least 100 KB to a text file. Package sizes are the "Stat" sizes of
  * webpack-bundle-analyzer (module sources before minification).
  *
  * Options:
  *   asset      RegExp for the JS file to inspect, e.g. /js\/index/. Default: the biggest JS file.
  *   top        Number of packages to print to the console. Default: 10.
+ *   showAll    true lists every package in the file, not only those of at least 100 KB. Default: false.
+ *   showDuplicates  true also lists packages bundled from more than one location. Default: false.
  *   outputDir  Where packages.txt goes. Default: <webpack context>/bundle-report.
  *   groupBy    (file) => string | undefined. Overrides the package name of a source file.
  */
 class PackageSizePlugin {
-  constructor({ asset, top = 10, outputDir, groupBy } = {}) {
-    this.options = { asset, top, outputDir, groupBy };
+  constructor({ asset, top = 10, showAll = false, showDuplicates = false, outputDir, groupBy } = {}) {
+    this.options = { asset, top, showAll, showDuplicates, outputDir, groupBy };
     this.packageCache = new Map();
   }
 
@@ -37,8 +40,8 @@ class PackageSizePlugin {
         const dir = path.resolve(compiler.context, this.options.outputDir || 'bundle-report');
         const suffix = compiler.name ? `.${compiler.name.replace(/[^\w.-]+/g, '_')}` : '';
         fs.mkdirSync(dir, { recursive: true });
-        fs.writeFileSync(path.join(dir, `packages${suffix}.txt`), this.format(report) + '\n');
-        console.log(`\n${this.format(report, this.options.top)}\n`);
+        fs.writeFileSync(path.join(dir, `packages${suffix}.txt`), this.formatFile(report) + '\n');
+        console.log(`\n${this.formatConsole(report)}\n`);
       } catch (error) {
         // A reporting problem must never fail a production build.
         logger.warn(`Could not create the package size report: ${error.stack}`);
@@ -126,24 +129,37 @@ class PackageSizePlugin {
     return found;
   }
 
-  format(report, top = report.packages.length) {
+  formatConsole(report) {
+    const { top } = this.options;
+    return this.format(report, 'Biggest packages', report.packages.slice(0, top), top);
+  }
+
+  formatFile(report) {
+    if (this.options.showAll) return this.format(report, 'Biggest packages', report.packages);
+    const big = report.packages.filter((entry) => entry.size >= MIN_FILE_SIZE);
+    return this.format(report, 'Biggest packages bigger than 100KB', big);
+  }
+
+  format(report, title, packages, maxCopies = Infinity) {
     const lines = [
       `Built: ${report.date}`,
       `Bundle: ${report.file}`,
       `Emitted file: ${formatSize(report.emittedSize)}`,
       `Packages before minification (Stat): ${formatSize(report.statSize)}`,
       '',
-      `Biggest packages (${Math.min(top, report.packages.length)} of ${report.packages.length}):`,
+      `${title} (${packages.length} of ${report.packages.length}):`,
     ];
-    for (const { name, size, modules } of report.packages.slice(0, top)) {
+    for (const { name, size, modules } of packages) {
       const share = ((size / report.statSize) * 100).toFixed(1);
       lines.push(`  * ${name} - ${formatSize(size)} (${share}%, ${formatModules(modules)})`);
     }
 
-    const copies = report.packages.filter((entry) => entry.locations.length > 1);
+    const copies = this.options.showDuplicates
+      ? report.packages.filter((entry) => entry.locations.length > 1)
+      : [];
     if (copies.length) {
       lines.push('', 'Packages bundled from more than one location:');
-      for (const { name, locations } of copies.slice(0, top)) {
+      for (const { name, locations } of copies.slice(0, maxCopies)) {
         lines.push(`  * ${name}`, ...locations.map((location) => `      ${location}`));
       }
     }
