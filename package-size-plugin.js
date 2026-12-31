@@ -53,9 +53,10 @@ class PackageSizePlugin {
 
         const dir = path.resolve(compiler.context, this.options.outputDir || 'bundle-report');
         const suffix = compiler.name ? `.${compiler.name.replace(/[^\w.-]+/g, '_')}` : '';
+        const reportFile = path.join(dir, `packages${suffix}.txt`);
         fs.mkdirSync(dir, { recursive: true });
-        fs.writeFileSync(path.join(dir, `packages${suffix}.txt`), this.formatFile(report) + '\n');
-        console.log(`\n${this.formatConsole(report)}\n`);
+        fs.writeFileSync(reportFile, this.formatFile(report) + '\n');
+        console.log(`\n${this.formatConsole(report)}\n\nReport file: ${reportFile}\n`);
       } catch (error) {
         // A reporting problem must never fail a production build.
         logger.warn(`Could not create the package size report: ${error.stack}`);
