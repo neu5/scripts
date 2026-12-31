@@ -15,7 +15,8 @@ const DETAILS_LIMIT = 5;
  * packages that webpack merged into its modules, and its nested node_modules.
  *
  * Options:
- *   asset      RegExp for the JS file to inspect, e.g. /js\/index/. Default: the biggest JS file.
+ *   asset      RegExp for the JS file to measure, e.g. /js\/index/. If it matches several
+ *              files, they are added up. Default: all JS files of the build.
  *   top        Number of packages to print to the console. Default: 10.
  *   showAll    true lists every package in the file, not only those of at least 100 KB. Default: false.
  *   showDuplicates  true also lists packages bundled from more than one location. Default: false.
@@ -64,7 +65,8 @@ class PackageSizePlugin {
 
   createReport(compilation) {
     const { chunkGraph } = compilation;
-    const candidates = [];
+    const files = new Map();
+    const chunks = new Map();
     for (const chunk of compilation.chunks) {
       for (const file of chunk.files) {
         const name = file.split('?')[0];
@@ -72,52 +74,72 @@ class PackageSizePlugin {
         if (this.options.asset && name.search(this.options.asset) === -1) continue;
         const asset = compilation.getAsset(file);
         const size = asset ? asset.info.size || asset.source.size() : 0;
-        candidates.push({ chunk, file, size });
+        files.set(file, size);
+        chunks.set(chunk, file);
       }
     }
-    if (!candidates.length) return null;
-    const { chunk, file, size } = candidates.reduce((a, b) => (b.size > a.size ? b : a));
+    if (!files.size) return null;
 
     const { context } = compilation.compiler;
     const packages = new Map();
     const included = new Map();
     let statSize = 0;
-    const add = (module, merged) => {
+    let repeatedSize = 0;
+    const add = (module, merged, chunk) => {
       // Scope-hoisted modules are merged into one; count what is inside.
       if (Array.isArray(module.modules)) {
-        module.modules.forEach((inner) => add(inner, module));
+        module.modules.forEach((inner) => add(inner, module, chunk));
         return;
       }
       const bytes = module.size('javascript');
       if (!bytes) return;
       const { name, location } = this.getPackage(module, context);
       let entry = packages.get(name);
-      if (!entry) packages.set(name, (entry = { name, size: 0, modules: 0, locations: new Set() }));
+      if (!entry) {
+        entry = { name, size: 0, modules: 0, locations: new Set(), jsFiles: new Map() };
+        packages.set(name, entry);
+      }
       entry.size += bytes;
-      entry.modules += 1;
       if (location) entry.locations.add(location);
+      addSize(entry.jsFiles, chunks.get(chunk), bytes);
       statSize += bytes;
+
+      // A module that is in several JS files takes space in each of them.
+      let info = included.get(module);
+      if (info) {
+        repeatedSize += bytes;
+      } else {
+        entry.modules += 1;
+        info = { name, bytes: 0, targets: new Set([module]), runtimes: new Set() };
+        included.set(module, info);
+      }
+      info.bytes += bytes;
+      info.runtimes.add(chunk.runtime);
       // Webpack moves the importers of a merged module's root to the merged module.
-      const targets = merged && merged.rootModule === module ? [module, merged] : [module];
-      included.set(module, { name, bytes, targets });
+      if (merged && merged.rootModule === module) info.targets.add(merged);
     };
-    for (const module of chunkGraph.getChunkModulesIterable(chunk)) {
-      if (chunkGraph.getModuleSourceTypes(module, chunk.runtime).has('javascript')) add(module);
+    for (const chunk of chunks.keys()) {
+      for (const module of chunkGraph.getChunkModulesIterable(chunk)) {
+        if (chunkGraph.getModuleSourceTypes(module, chunk.runtime).has('javascript')) {
+          add(module, null, chunk);
+        }
+      }
     }
-    if (this.options.detailed) this.addDetails(compilation, chunk, packages, included);
+    if (this.options.detailed) this.addDetails(compilation, packages, included);
 
     return {
       date: new Date().toISOString(),
-      file,
-      emittedSize: size,
+      files: [...files].map(([name, size]) => ({ name, size })).sort((a, b) => b.size - a.size),
+      emittedSize: [...files.values()].reduce((sum, size) => sum + size, 0),
       statSize,
+      repeatedSize,
       packages: [...packages.values()]
         .map((entry) => ({ ...entry, locations: [...entry.locations].sort() }))
         .sort((a, b) => b.size - a.size || a.name.localeCompare(b.name)),
     };
   }
 
-  addDetails(compilation, chunk, packages, included) {
+  addDetails(compilation, packages, included) {
     const { moduleGraph, requestShortener } = compilation;
     const { context } = compilation.compiler;
 
@@ -128,7 +150,7 @@ class PackageSizePlugin {
       entry.importers = new Map();
     }
 
-    for (const [module, { name, bytes, targets }] of included) {
+    for (const [module, { name, bytes, targets, runtimes }] of included) {
       const entry = packages.get(name);
       const format = getFormat(module);
       const total = entry.formats.get(format) || { size: 0, modules: 0 };
@@ -150,13 +172,14 @@ class PackageSizePlugin {
         addSize(entry.files, module.readableIdentifier(requestShortener), bytes);
       }
 
-      const connections = targets.flatMap((target) => [...moduleGraph.getIncomingConnections(target)]);
+      const connections = [...targets].flatMap((target) => [...moduleGraph.getIncomingConnections(target)]);
       for (const connection of connections) {
         const { dependency } = connection;
         // The original importer, also when webpack has merged it into another module.
         const importer = dependency && moduleGraph.getParentModule(dependency);
         const from = importer && included.get(importer);
-        if (!from || from.name === name || !connection.isTargetActive(chunk.runtime)) continue;
+        if (!from || from.name === name) continue;
+        if (![...runtimes].some((runtime) => connection.isTargetActive(runtime))) continue;
 
         const kind = dependency.category === 'commonjs' ? 'require' : 'import';
         if (!entry.importers.has(kind)) entry.importers.set(kind, new Map());
@@ -211,18 +234,28 @@ class PackageSizePlugin {
   }
 
   format(report, title, packages, maxCopies = Infinity) {
+    const { files } = report;
+    const split = files.length > 1;
     const lines = [
       `Built: ${report.date}`,
-      `Bundle: ${report.file}`,
-      `Emitted file: ${formatSize(report.emittedSize)}`,
+      `Bundle: ${split ? `${files.length} JS files` : files[0].name}`,
+      `Emitted ${split ? 'files' : 'file'}: ${formatSize(report.emittedSize)}`,
       `Packages before minification (Stat): ${formatSize(report.statSize)}`,
-      '',
-      `${title} (${packages.length} of ${report.packages.length}):`,
     ];
+    if (report.repeatedSize) {
+      lines.push(`  of which repeated in more than one JS file: ${formatSize(report.repeatedSize)}`);
+    }
+    if (split) {
+      const shown = files.slice(0, this.options.top);
+      lines.push('', `Biggest JS files (${shown.length} of ${files.length}):`);
+      lines.push(...shown.map(({ name, size }) => `  * ${name} - ${formatSize(size)}`));
+    }
+    lines.push('', `${title} (${packages.length} of ${report.packages.length}):`);
     for (const entry of packages) {
       const { name, size, modules } = entry;
       const share = ((size / report.statSize) * 100).toFixed(1);
-      lines.push(`  * ${name} - ${formatSize(size)} (${share}%, ${formatModules(modules)})`);
+      const spread = entry.jsFiles.size > 1 ? `, in ${entry.jsFiles.size} JS files` : '';
+      lines.push(`  * ${name} - ${formatSize(size)} (${share}%, ${formatModules(modules)}${spread})`);
       if (this.options.detailed) lines.push(...formatDetails(entry), '');
     }
     if (lines[lines.length - 1] === '') lines.pop();
@@ -262,6 +295,7 @@ function formatDetails(entry) {
     [...map].sort((a, b) => b[1] - a[1]).map(([name, size]) => `${name} - ${formatSize(size)}`);
 
   list('Location', entry.locations);
+  if (entry.jsFiles.size > 1) list('In JS files', bySize(entry.jsFiles));
   list(
     'Formats',
     [...entry.formats]
